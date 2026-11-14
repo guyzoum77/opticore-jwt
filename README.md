@@ -4,6 +4,10 @@ Overview
 ------------
 This JWT (JSON Web Token) package provides functionality for creating (signing) and verifying JWTs in a Node.js environment using TypeScript. JWTs are a compact, URL-safe means of representing claims between two parties.
 
+Requirements
+------------
+* Node.js >= 26.12.1
+
 Installation
 ------------
 <blockquote>npm i opticore-jwt</blockquote>
@@ -32,17 +36,23 @@ sign(payload: object, privateSecretKey: string, headerAlgorithm: AlgorithmType,
 
 **Parameters:**
 * `payload` (object): The payload to include in the JWT. This typically contains user-specific data and claims.
-* `secret` (string): The secret key used to sign the token.
-* `algorithm` (string, optional): The hashing algorithm to use for signing. Defaults to 'HS256', currently supports only 'HS256'.
+* `privateSecretKey` (string): for `HS256`/`HS384`/`HS512`, the HMAC secret (at least 32 bytes); for `RS256`/`RS384`/`RS512`, a PEM RSA private key (at least 2048 bits).
+* `headerAlgorithm` (`AlgorithmType`): the `alg` written in the header. Only `HS256`, `HS384`, `HS512`, `RS256`, `RS384` and `RS512` are supported (see [Security](#security)).
+* `signAlgorithm` (`HashAlgorithmType`): the digest used for the HMAC (`'sha256' | 'sha512' | 'sha3-256' | 'sha3-512'`). RS* tokens use the digest implied by the algorithm (RS256 = SHA-256, ...).
+* `options` (`SignOptionsInterface`): claims and options (`expiresIn`, `notBefore`, `audience`, `subject`, `issuer`, `jwtId`, `noTimestamp`, `mutatePayload`, `header`, `encoding`, `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`).
 
 **Returns:**
 * `string`: The generated JWT.
+
+**Throws** when the algorithm is not supported or the key does not satisfy the key policy (see [Security](#security)).
 
 Example
 ```
 import { JWToken } from 'opticore-jwt';
 const payload = { userId: 123, role: "ROLE_ADMIN" };
-const secret = 'my-secret' // we recommanding to use rsa key;
+// An HMAC secret must be at least 32 bytes long: load a random value from your environment,
+// e.g. generated with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`
+const secret = process.env.JWT_SECRET; // e.g. 'a-random-secret-of-at-least-32-bytes!'
 
 const signOptions = {
     algorithm: 'HS256',
@@ -51,7 +61,7 @@ const signOptions = {
     subject: 'user',
     issuer: 'my-issuer',
     jwtId: 'unique-id',
-    noTimestamp: true,
+    // do not set noTimestamp: the `iat` claim is required by verify's `maxAge` option
     header: { alg: 'HS256', typ: 'JWT' },
     encoding: 'base64'
 };
@@ -72,11 +82,12 @@ verify(token: string, publicSecretKey: string, signAlgorithm: HashAlgorithmType,
 ```
 **Parameters:**
 * `token` (string): The JWT to verify.
-* `secret` (string): The secret key used to verify the token.
-* `algorithm` (string, optional): The hashing algorithm used for verifying the token. Defaults to 'HS256'. Must match the algorithm used when signing the token.
+* `publicSecretKey` (string): the HMAC secret for HS* tokens, or the PEM RSA public key for RS* tokens.
+* `signAlgorithm` (`HashAlgorithmType`): the HMAC digest. Must match the one used when signing the token.
+* `options` (`VerifyOptionsInterface`): `algorithm` (pins the expected header `alg`), `audience`, `subject`, `issuer`, `jwtId`, `maxAge`, `clockTolerance`, `clockTimestamp`, `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`.
 
 **Returns:**
-* `VerifyAccessTokenInterface`: The decoded payload if the token is valid, or null if verification fails.
+* `VerifyAccessTokenInterface`: an object with a `status`. `verify` never throws on a malformed or forged token: it answers `INVALID`.
 
 #### VerifyAccessTokenInterface contains :
 * `status:` 'VALID' | 'EXPIRED' | 'INVALID';
@@ -100,7 +111,7 @@ const decodedPayload = JWToken.verify(token, secret, 'sha3-512', verifyOptions);
 console.log('Decoded Payload:', decodedPayload);
 
 Decoded Payload: {
-  status: 'valid',
+  status: 'VALID',
   payload: {
     userId: 123,
     role: 'ROLE_ADMIN',
@@ -108,7 +119,8 @@ Decoded Payload: {
     aud: 'my-audience',
     sub: 'user',
     iss: 'my-issuer',
-    jti: 'unique-id'
+    jti: 'unique-id',
+    iat: 1721860119
   }
 }
 ```
@@ -117,24 +129,36 @@ Decoded Payload: {
    
    Purpose:
    
-   The `refreshToken` method is used to generate a new JSON Web Token (JWT) based on the payload of an existing token. This is particularly useful when the existing token has expired but the payload is still valid and can be reissued. The method verifies the original token, checks if it has expired, and if valid, issues a new token with a fresh expiration time.
+   The `refreshToken` method is used to generate a new JSON Web Token (JWT) based on the payload of an existing token. This is particularly useful when the existing token has expired but the payload is still valid and can be reissued. The method verifies the original token and only refreshes it when its signature is valid, it is `EXPIRED`, and its other claims (`nbf`, `aud`, `sub`, `iss`, `jti`, `maxAge`) pass `verifyOptions`; it then issues a new token with a fresh expiration time.
+
+Signature:
+```
+refreshToken(token: string, privateSecretKey: string, publicSecretKey: string, headerAlgorithm: AlgorithmType,
+             signAlgorithm: HashAlgorithmType, signOptions: SignOptionsInterface, verifyOptions: VerifyOptionsInterface,
+             expiresTime?: number): string | null
+```
 
 **Parameters:**
 * `token` (string): The JWT to be refreshed. This token must be in the format `header.payload.signature`
-* `secret` (string): The secret key used to sign the JWT. This key must match the one used to sign the original token.
-* `signAlgorithm` (`HashAlgorithmType`): The algorithm used for signing the token. Common algorithms include 'HS256', 'HS384', and 'HS512'.
-* `options` (`VerifyOptionsInterface`): An object containing verification options such as `clockTolerance` and expected values for claims like `audience`, `issuer`, etc.
+* `privateSecretKey` (string): The key used to sign the new token (HMAC secret, or PEM RSA private key).
+* `publicSecretKey` (string): The key used to verify the original token (the same HMAC secret, or the PEM RSA public key).
+* `headerAlgorithm` (`AlgorithmType`): The `alg` of the new token (`HS256`, `HS384`, `HS512`, `RS256`, `RS384` or `RS512`).
+* `signAlgorithm` (`HashAlgorithmType`): The HMAC digest (`'sha256' | 'sha512' | 'sha3-256' | 'sha3-512'`).
+* `signOptions` (`SignOptionsInterface`): The sign options of the new token.
+* `verifyOptions` (`VerifyOptionsInterface`): An object containing verification options such as `clockTolerance` and expected values for claims like `audience`, `issuer`, etc.
+* `expiresTime` (number, optional): The absolute `exp` (seconds since the epoch) of the new token. Defaults to now + 1 hour.
 
 **Return Value:**
-* `string | null`: Returns a new JWT as a string if the original token is successfully verified and refreshed. Returns `null` if the token cannot be refreshed (e.g., if it is invalid or does not meet the required criteria).
+* `string | null`: Returns a new JWT as a string if the original token is successfully verified and refreshed. Returns `null` if the token cannot be refreshed (e.g., if it is invalid, forged, still valid, or does not meet the required criteria).
 
 Example
 ```
 const token = 'your.jwt.token.here';
-const secret = 'your-secret-key';
-const options = { clockTolerance: 10, algorithm: 'HS256' }; // Example options
+const secret = process.env.JWT_SECRET; // at least 32 bytes
+const signOptions = { audience: 'my-audience', issuer: 'my-issuer' };
+const verifyOptions = { clockTolerance: 10, algorithm: 'HS256', audience: 'my-audience', issuer: 'my-issuer' };
 
-const newToken = JWToken.refreshToken(token, secret, 'HS256', options);
+const newToken = JWToken.refreshToken(token, secret, secret, 'HS256', 'sha256', signOptions, verifyOptions);
 if (newToken) {
     console.log('New Token:', newToken);
     // implement your logic 
@@ -146,9 +170,52 @@ if (newToken) {
 
 ### **Notice**
 ```
-it is recommended to use an RSA key as a secret for signature as well as verification.
+it is recommended to use RS256/RS384/RS512 with an RSA key pair (>= 2048 bits): sign with the PEM private key and verify with the PEM public key.
 And you must ensure that the algorithm passed as a parameter in the sign method must be the same as the one passed as a parameter in the verify method
 ```
+
+Security
+--------
+
+### Breaking changes
+* HMAC secrets shorter than 32 bytes are refused (sign throws, verify answers `INVALID`) unless `allowInsecureKeySizes: true`; an empty secret is always refused.
+* RS256/RS384/RS512 are real RSA signatures (sign with a PEM private key, verify with the PEM public key); RSA keys must be at least 2048 bits and of type RSA.
+* Only `HS256`, `HS384`, `HS512`, `RS256`, `RS384` and `RS512` are accepted. `none`, `ES*` and `PS*` (which used to be silently signed with an HMAC) are refused.
+* `exp` and `nbf` are always enforced, even without `clockTolerance` (an expired token used to stay valid), and must be finite numbers.
+* `maxAge` requires a numeric `iat`: a token signed with `noTimestamp: true` is `INVALID` when verified with `maxAge`.
+* A header carrying `crit` is refused.
+* Tokens longer than 64 KiB are refused.
+* `refreshToken` re-checks the claims of the expired token against `verifyOptions` and the new token always carries an `exp` (now + 1 hour by default).
+
+### Algorithms and keys
+| `alg` | Key used by `sign` | Key used by `verify` | Requirement |
+|---|---|---|---|
+| `HS256`, `HS384`, `HS512` | shared secret | the same secret | non-empty, at least 32 bytes (UTF-8), never a PEM key |
+| `RS256`, `RS384`, `RS512` | PEM RSA private key | PEM RSA public key | RSA key, modulus at least 2048 bits |
+
+* An HS* token is never verified with a PEM key and an RS* token never with a plain secret (algorithm confusion is refused).
+* `options.algorithm` in `verify` pins the expected header `alg`; set it.
+* HMAC signatures are compared in constant time, and only the canonical base64url spelling of a signature is accepted.
+* `jku`, `x5u`, `kid` headers are never dereferenced.
+
+### Verification limits
+* Tokens longer than 64 KiB (65 536 characters), not made of three base64url parts, or whose header/payload is not a JSON object are `INVALID` (`verify` never throws on such input).
+* `exp`: the token is `EXPIRED` when `now >= exp + clockTolerance`, or when `exp` is present but not a finite number.
+* `nbf`: the token is `INVALID` when `now < nbf - clockTolerance`, or when `nbf` is present but not a finite number.
+* `clockTolerance` defaults to `0` seconds.
+* `maxAge`: the token is `INVALID` when `iat` is missing or not a finite number, or when it is older than `maxAge`.
+* A header with a `crit` parameter is `INVALID` (no extension is understood, RFC 7515 §4.1.11).
+
+### Opt-out options
+Both options are accepted by `sign` (in `SignOptionsInterface`) and `verify` (in `VerifyOptionsInterface`) and must be booleans.
+
+* `allowInsecureKeySizes: true` accepts HMAC secrets shorter than 32 bytes and RSA keys smaller than 2048 bits.
+
+> **Warning:** a short HMAC secret can be brute-forced offline from any token, and RSA keys under 2048 bits can be factored: anyone who succeeds can forge tokens. Only use this option to read legacy tokens while you rotate keys. An empty secret is refused even with this option.
+
+* `allowInvalidAsymmetricKeyTypes: true` lets an RS* algorithm use a PEM key that is not an RSA key.
+
+> **Warning:** using a key whose type does not match the algorithm defeats the key policy; keep it disabled unless you know exactly why you need it.
 
 Security Issues
 ---------------

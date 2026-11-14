@@ -1,6 +1,6 @@
 import {AlgorithmType} from "../types/algorithm.type";
 import {BaseUrlUtils} from "../utils/baseUrl.utils";
-import {BinaryToTextEncoding, createHmac} from "node:crypto";
+import {BinaryToTextEncoding, createHmac, createPrivateKey, createPublicKey, createSign, createVerify, KeyObject, randomInt, timingSafeEqual} from "node:crypto";
 import {HashAlgorithmType} from "../types/hashAlgorithm.type";
 import {SignOptionsInterface as SignOptions} from "../interfaces/signOptions.interface";
 import {JwtHeader} from "../interfaces/jwtHeader.interface";
@@ -12,6 +12,114 @@ import {VerifyDecodePayloadInterface as VerifyDecodePayload} from "../interfaces
 import {VerifyAccessTokenInterface as VerifyResult} from "../interfaces/VerifyAccessTokenInterface";
 import {TokenStatusEnum as tokenStatus} from "../enums/tokenStatus.enum";
 import {charsetConstant as charset} from "../utils/constants/charset.constant";
+
+/**
+ * HS256/384/512 = HMAC with a shared secret; RS256/384/512 = RSASSA-PKCS1-v1_5 with a PEM key pair.
+ * Every other algorithm (none, ES*, PS*) used to be silently signed with an HMAC: it is now refused.
+ */
+const HMAC_ALGORITHMS: ReadonlySet<string> = new Set(["HS256", "HS384", "HS512"]);
+const RSA_ALGORITHMS: Readonly<Record<string, string>> = { RS256: "RSA-SHA256", RS384: "RSA-SHA384", RS512: "RSA-SHA512" };
+
+const isPemKey = (key: unknown): boolean => typeof key === "string" && key.includes("-----BEGIN");
+const isRsaAlgorithm = (alg: unknown): alg is keyof typeof RSA_ALGORITHMS =>
+    typeof alg === "string" && Object.prototype.hasOwnProperty.call(RSA_ALGORITHMS, alg);
+const isSupportedAlgorithm = (alg: unknown): boolean => typeof alg === "string" && (HMAC_ALGORITHMS.has(alg) || isRsaAlgorithm(alg));
+const toBase64Url = (value: string): string => value.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+const fromBase64Url = (value: string): Buffer => Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+
+/** Minimum HMAC secret length in bytes (256 bits, RFC 7518 §3.2) and minimum RSA modulus length in bits. */
+const MIN_HMAC_SECRET_BYTES: number = 32;
+const MIN_RSA_MODULUS_BITS: number = 2048;
+/** Upper bound on the size of a token accepted by verify (protects JSON.parse / crypto from oversized input). */
+const MAX_TOKEN_LENGTH: number = 64 * 1024;
+
+interface KeyPolicy {
+    allowInsecureKeySizes?: boolean;
+    allowInvalidAsymmetricKeyTypes?: boolean;
+}
+
+/**
+ * Returns an error message when the key cannot safely be used with the algorithm, or null when it can.
+ * HMAC: the secret must be a non-empty string of at least 32 bytes (shorter secrets only with allowInsecureKeySizes; empty never).
+ * RSA: the key must be a PEM RSA key (other types only with allowInvalidAsymmetricKeyTypes) of at least 2048 bits
+ * (smaller only with allowInsecureKeySizes).
+ */
+function keyPolicyError(key: unknown, alg: string, policy: KeyPolicy): string | null {
+    if (typeof key !== "string" || key.length === 0) {
+        return "A non-empty string key is required.";
+    }
+    if (HMAC_ALGORITHMS.has(alg)) {
+        if (isPemKey(key)) {
+            // Algorithm confusion guard: a PEM key is never an HMAC secret.
+            return "An HMAC (HS*) token must be signed with a secret, not a PEM key.";
+        }
+        if (Buffer.byteLength(key, "utf8") < MIN_HMAC_SECRET_BYTES && policy.allowInsecureKeySizes !== true) {
+            return `An HMAC secret must be at least ${MIN_HMAC_SECRET_BYTES} bytes long (set allowInsecureKeySizes to bypass).`;
+        }
+        return null;
+    }
+    if (isRsaAlgorithm(alg)) {
+        if (!isPemKey(key)) {
+            return "An RSA (RS*) token must be signed with a PEM private key and verified with a PEM public key.";
+        }
+        let keyObject: KeyObject;
+        try {
+            keyObject = key.includes("PRIVATE KEY") ? createPrivateKey(key) : createPublicKey(key);
+        } catch {
+            return "The PEM key could not be parsed.";
+        }
+        if (keyObject.asymmetricKeyType !== "rsa" && policy.allowInvalidAsymmetricKeyTypes !== true) {
+            return `An RS* algorithm requires an RSA key, got ${String(keyObject.asymmetricKeyType)}.`;
+        }
+        const modulusLength: number | undefined = keyObject.asymmetricKeyDetails?.modulusLength;
+        if (typeof modulusLength === "number" && modulusLength < MIN_RSA_MODULUS_BITS && policy.allowInsecureKeySizes !== true) {
+            return `An RSA key must be at least ${MIN_RSA_MODULUS_BITS} bits long (set allowInsecureKeySizes to bypass).`;
+        }
+        return null;
+    }
+    return msg.algErrMsg;
+}
+
+function computeSignature(signingInput: string, key: string, alg: string, hashAlgorithm: HashAlgorithmType, encoding: string | undefined, policy: KeyPolicy): string {
+    if (!isSupportedAlgorithm(alg)) {
+        throw new StackTraceHandler(msg.algErrTitle, msg.algErrName, msg.algErrMsg, JWToken.codeStatus, true);
+    }
+    const keyError: string | null = keyPolicyError(key, alg, policy);
+    if (keyError) {
+        throw new StackTraceHandler(msg.algTypeErrTitle, msg.algTypeErrName, keyError, JWToken.codeStatus, true);
+    }
+    if (HMAC_ALGORITHMS.has(alg)) {
+        return toBase64Url(createHmac(hashAlgorithm, key).update(signingInput).digest(<BinaryToTextEncoding>encoding || "base64"));
+    }
+    const signer = createSign(RSA_ALGORITHMS[alg]);
+    signer.update(signingInput);
+    signer.end();
+    return toBase64Url(signer.sign(key).toString("base64"));
+}
+
+function signatureMatches(signingInput: string, signature: string, key: string, alg: string, hashAlgorithm: HashAlgorithmType, policy: KeyPolicy): boolean {
+    try {
+        if (keyPolicyError(key, alg, policy)) return false;
+        if (HMAC_ALGORITHMS.has(alg)) {
+            // Compare the canonical base64url strings in constant time (a byte comparison would accept
+            // several textual encodings of the same signature, i.e. a malleable token).
+            const expected: Buffer = Buffer.from(toBase64Url(createHmac(hashAlgorithm, key).update(signingInput).digest("base64")));
+            const provided: Buffer = Buffer.from(signature);
+            return expected.length === provided.length && timingSafeEqual(expected, provided);
+        }
+        if (!isRsaAlgorithm(alg)) return false;
+        const signatureBytes: Buffer = fromBase64Url(signature);
+        if (toBase64Url(signatureBytes.toString("base64")) !== signature) return false;
+        const verifier = createVerify(RSA_ALGORITHMS[alg]);
+        verifier.update(signingInput);
+        verifier.end();
+        return verifier.verify(key, signatureBytes);
+    } catch {
+        return false;
+    }
+}
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
 export class JWToken {
     
@@ -68,6 +176,7 @@ export class JWToken {
      * @param options
      */
     static sign(payload: object, secretKey: string, headerAlgorithm: AlgorithmType, signAlgorithm: HashAlgorithmType, options: SignOptions): string {
+        options = options || {};
         const currentTimestamp: number = Math.floor(Date.now() / 1000);
         const fullPayload = {
             ...payload,
@@ -89,12 +198,7 @@ export class JWToken {
         const encodedHeader: string  = BaseUrlUtils.base64UrlEncode(JSON.stringify(fullHeader));
         const encodedPayload: string = BaseUrlUtils.base64UrlEncode(JSON.stringify(fullPayload));
 
-        const signature: string = createHmac(signAlgorithm, secretKey)
-            .update(`${encodedHeader}.${encodedPayload}`)
-            .digest(<BinaryToTextEncoding>options.encoding || "base64")
-            .replace(/=+$/, "")
-            .replace(/\+/g, "-")
-            .replace(/\//g, "_");
+        const signature: string = computeSignature(`${encodedHeader}.${encodedPayload}`, secretKey, String(fullHeader.alg), signAlgorithm, options.encoding, options);
 
         return `${encodedHeader}.${encodedPayload}.${signature}`;
     }
@@ -108,13 +212,41 @@ export class JWToken {
      * @param options
      *
      * Return a valid as status and payload after all verification conditions are met.
+     * Security rules: only HS256/384/512 and RS256/384/512 are accepted (never "none"); an HS* token is never
+     * verified with a PEM key and an RS* token never with a plain secret (algorithm confusion); HMAC secrets must
+     * be >= 32 bytes and RSA keys >= 2048 bits unless `allowInsecureKeySizes` is true; a header carrying `crit`
+     * is rejected (no extension is understood); exp/nbf must be finite numbers and are always enforced;
+     * `maxAge` requires a numeric `iat` (a token without `iat` is INVALID when maxAge is set); tokens longer
+     * than 64 KiB are rejected without being parsed.
      */
     static verify(token: string, secretKey: string, signAlgorithm: HashAlgorithmType, options: VerifyOptions): VerifyResult {
-        const [headerB64, payloadB64, signature] = token.split(".");
+        options = options || {};
+        const parts: string[] = typeof token === "string" && token.length <= MAX_TOKEN_LENGTH ? token.split(".") : [];
+        if (parts.length !== 3 || parts.some((part: string) => !/^[A-Za-z0-9_-]+$/.test(part))) {
+            return { status: tokenStatus.invalid, message: msg.signErrMsg };
+        }
+        const [headerB64, payloadB64, signature] = parts;
 
-        const decodedHeader: JwtHeader = JSON.parse(BaseUrlUtils.base64UrlDecode(headerB64));
+        let decodedHeader: JwtHeader;
+        let payload: VerifyDecodePayload;
+        try {
+            decodedHeader = JSON.parse(BaseUrlUtils.base64UrlDecode(headerB64));
+            payload = JSON.parse(BaseUrlUtils.base64UrlDecode(payloadB64));
+        } catch {
+            return { status: tokenStatus.invalid, message: msg.signErrMsg };
+        }
+        if (!decodedHeader || typeof decodedHeader !== "object" || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+            return { status: tokenStatus.invalid, message: msg.signErrMsg };
+        }
         if (options.algorithm && decodedHeader.alg !== options.algorithm) {
             return { status: tokenStatus.invalid, message: msg.algErrMsg };
+        }
+        if (!isSupportedAlgorithm(decodedHeader.alg)) {
+            return { status: tokenStatus.invalid, message: msg.algErrMsg };
+        }
+        // RFC 7515 §4.1.11: critical extensions that are not understood MUST make the token invalid.
+        if (decodedHeader.crit !== undefined) {
+            return { status: tokenStatus.invalid, message: msg.signErrMsg };
         }
 
         switch (true) {
@@ -140,27 +272,19 @@ export class JWToken {
                 return { status: tokenStatus.invalid, message: msg.allowInvAsyErrMsg };
         }
 
-        const signatureCheck: string = createHmac(signAlgorithm, secretKey)
-            .update(`${headerB64}.${payloadB64}`)
-            .digest("base64")
-            .replace(/=+$/, "")
-            .replace(/\+/g, "-")
-            .replace(/\//g, "_");
-
-        if (signature !== signatureCheck) {
+        if (!signatureMatches(`${headerB64}.${payloadB64}`, signature, secretKey, decodedHeader.alg as string, signAlgorithm, options)) {
             return { status: tokenStatus.invalid, message: msg.signErrMsg };
         }
 
-        const payload = JSON.parse(BaseUrlUtils.base64UrlDecode(payloadB64));
+        const currentTimestamp: number = typeof options.clockTimestamp === "number" ? options.clockTimestamp : Math.floor(Date.now() / 1000);
+        const clockTolerance: number = typeof options.clockTolerance === "number" ? options.clockTolerance : 0;
 
-        options.clockTimestamp = Math.floor(Date.now() / 1000);
-        const currentTimestamp: number = options.clockTimestamp;
-
-        if (payload.exp && currentTimestamp >= payload.exp + options.clockTolerance || 0) {
+        // exp / nbf are ALWAYS enforced (without a clockTolerance, `exp + undefined` was NaN and nothing ever expired)
+        if (payload.exp !== undefined && (!isFiniteNumber(payload.exp) || currentTimestamp >= payload.exp + clockTolerance)) {
             return { status: tokenStatus.expired, payload, message: msg.tokenExpiresErrMsg };
         }
 
-        if (payload.nbf && currentTimestamp < payload.nbf - (options.clockTolerance!)) {
+        if (payload.nbf !== undefined && (!isFiniteNumber(payload.nbf) || currentTimestamp < payload.nbf - clockTolerance)) {
             return { status: tokenStatus.invalid, message: msg.tokenInactivatedErrMsg };
         }
 
@@ -180,7 +304,8 @@ export class JWToken {
             return { status: tokenStatus.invalid, message: msg.jwtIdInvErrMsg };
         }
 
-        if (options.maxAge && (currentTimestamp - payload.iat) > this.toSeconds(options.maxAge)) {
+        // maxAge cannot be enforced without a numeric iat: such a token is refused (it used to pass, NaN > x being false).
+        if (options.maxAge && (!isFiniteNumber(payload.iat) || (currentTimestamp - payload.iat) > this.toSeconds(options.maxAge))) {
             return { status: tokenStatus.invalid, message: msg.tokenMaxErrMsg };
         }
 
@@ -200,6 +325,9 @@ export class JWToken {
      * @param expiresTime
      *
      * Return a new token when the generated token is expires.
+     * Only an EXPIRED token whose signature is valid AND whose other claims (nbf, aud, sub, iss, jti, maxAge)
+     * pass `verifyOptions` is refreshed. `expiresTime` is the absolute `exp` (seconds since epoch) of the new
+     * token; when omitted it defaults to now + 1 hour (it used to produce a token without any `exp`).
      */
     static refreshToken(token: string, privateSecretKey: string, publicSecretKey: string, headerAlgorithm: AlgorithmType,
                         signAlgorithm: HashAlgorithmType, signOptions: SignOptions, verifyOptions: VerifyOptions,
@@ -208,9 +336,18 @@ export class JWToken {
 
         if (verificationResult.status === tokenStatus.expired) {
             const payload: VerifyDecodePayload | undefined = verificationResult.payload;
-            if (payload) {
+            if (payload && isFiniteNumber(payload.exp)) {
+                // The expiry check short-circuits the other claim checks: re-run them as of just before expiry.
+                const claimsCheck: VerifyResult = this.verify(token, publicSecretKey, signAlgorithm, {
+                    ...(verifyOptions || {}),
+                    clockTimestamp: payload.exp - 1,
+                    clockTolerance: 0,
+                });
+                if (claimsCheck.status !== tokenStatus.valid) {
+                    return null;
+                }
                 delete payload.exp;
-                payload.exp = typeof expiresTime !== undefined
+                payload.exp = isFiniteNumber(expiresTime)
                     ? expiresTime
                     : Math.floor(Date.now() / 1000) + (60 * 60); // 1 hour
                 return this.sign(payload, privateSecretKey, headerAlgorithm, signAlgorithm, signOptions);
@@ -243,7 +380,7 @@ export class JWToken {
        const charString: string = charset;
        let random: string = "";
        for (let i = 0, n = charString.length; i < length; ++i) {
-           random += charString.charAt(Math.floor(Math.random() * n));
+           random += charString.charAt(randomInt(n));
        }
        return random;
     }

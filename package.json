@@ -1,14 +1,30 @@
 {
   "name": "opticore-jwt",
-  "version": "1.0.4",
+  "version": "1.0.6",
   "description": "json web token",
-  "main": "dist/index.js",
-  "module": "dist/index.mjs",
-  "types": "dist/index.d.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "build": "tsup",
-    "dev": "tsup --watch"
+    "test": "node --test test/*.test.mjs",
+    "build": "tsdown",
+    "dev": "tsdown --watch"
   },
   "repository": {
     "type": "git",
@@ -27,13 +43,16 @@
   },
   "homepage": "https://github.com/guyzoum77/opticore-jwt#readme",
   "devDependencies": {
-    "@types/node": "^20.14.11",
+    "@types/node": "^26.6.6",
     "ts-node": "^10.9.2",
-    "typescript": "^5.5.4"
+    "tsdown": "^0.23.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "opticore-console-log-message": "^1.0.1",
-    "tsup": "^8.2.2",
-    "tsx": "^4.16.2"
+    "opticore-console-log-message": "^1.0.1"
+  },
+  "engines": {
+    "node": ">=26.12.1"
   }
 }
