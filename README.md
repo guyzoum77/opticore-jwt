@@ -38,8 +38,8 @@ sign(payload: object, privateSecretKey: string, headerAlgorithm: AlgorithmType,
 * `payload` (object): The payload to include in the JWT. This typically contains user-specific data and claims.
 * `privateSecretKey` (string): for `HS256`/`HS384`/`HS512`, the HMAC secret (at least 32 bytes); for `RS256`/`RS384`/`RS512`, a PEM RSA private key (at least 2048 bits).
 * `headerAlgorithm` (`AlgorithmType`): the `alg` written in the header. Only `HS256`, `HS384`, `HS512`, `RS256`, `RS384` and `RS512` are supported (see [Security](#security)).
-* `signAlgorithm` (`HashAlgorithmType`): the digest used for the HMAC (`'sha256' | 'sha512' | 'sha3-256' | 'sha3-512'`). RS* tokens use the digest implied by the algorithm (RS256 = SHA-256, ...).
-* `options` (`SignOptionsInterface`): claims and options (`expiresIn`, `notBefore`, `audience`, `subject`, `issuer`, `jwtId`, `noTimestamp`, `mutatePayload`, `header`, `encoding`, `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`).
+* `signAlgorithm` (`HashAlgorithmType`): ignored unless `legacyHmacHash: true`. Every algorithm uses the digest named by `alg` (RFC 7518): HS256/RS256 = SHA-256, HS384/RS384 = SHA-384, HS512/RS512 = SHA-512.
+* `options` (`SignOptionsInterface`): claims and options (`expiresIn`, `notBefore`, `audience`, `subject`, `issuer`, `jwtId`, `noTimestamp`, `mutatePayload`, `header`, `encoding`, `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`, `legacyHmacHash`).
 
 **Returns:**
 * `string`: The generated JWT.
@@ -83,8 +83,8 @@ verify(token: string, publicSecretKey: string, signAlgorithm: HashAlgorithmType,
 **Parameters:**
 * `token` (string): The JWT to verify.
 * `publicSecretKey` (string): the HMAC secret for HS* tokens, or the PEM RSA public key for RS* tokens.
-* `signAlgorithm` (`HashAlgorithmType`): the HMAC digest. Must match the one used when signing the token.
-* `options` (`VerifyOptionsInterface`): `algorithm` (pins the expected header `alg`), `audience`, `subject`, `issuer`, `jwtId`, `maxAge`, `clockTolerance`, `clockTimestamp`, `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`.
+* `signAlgorithm` (`HashAlgorithmType`): ignored unless `legacyHmacHash: true` (the digest is the one named by the header `alg`).
+* `options` (`VerifyOptionsInterface`): `algorithm` (pins the expected header `alg`), `audience`, `subject`, `issuer`, `jwtId`, `maxAge`, `clockTolerance`, `clockTimestamp`, `requireExp` (refuse a token without `exp`), `requiredClaims` (e.g. `["sub", "iat"]`), `allowInsecureKeySizes`, `allowInvalidAsymmetricKeyTypes`, `legacyHmacHash`.
 
 **Returns:**
 * `VerifyAccessTokenInterface`: an object with a `status`. `verify` never throws on a malformed or forged token: it answers `INVALID`.
@@ -129,13 +129,15 @@ Decoded Payload: {
    
    Purpose:
    
-   The `refreshToken` method is used to generate a new JSON Web Token (JWT) based on the payload of an existing token. This is particularly useful when the existing token has expired but the payload is still valid and can be reissued. The method verifies the original token and only refreshes it when its signature is valid, it is `EXPIRED`, and its other claims (`nbf`, `aud`, `sub`, `iss`, `jti`, `maxAge`) pass `verifyOptions`; it then issues a new token with a fresh expiration time.
+   The `refreshToken` method is used to generate a new JSON Web Token (JWT) based on the payload of an existing token. This is particularly useful when the existing token has expired but the payload is still valid and can be reissued. The method verifies the original token and only refreshes it when its signature is valid, it is `EXPIRED`, and its other claims (`nbf`, `aud`, `sub`, `iss`, `jti`, `maxAge`) pass `verifyOptions`, and only within a grace window after its `exp` and before the absolute end of its chain (see `refreshOptions`); it then issues a new token with a fresh expiration time. Each refreshed token keeps `orig_iat`, the `iat` of the first token of the chain.
+
+> `refreshToken` turns an expired **access** token into a new one: anyone who obtains an expired token (logs, backups) can use it within the grace window. For long sessions, prefer opaque server-side refresh tokens (`generateStoredRefreshToken`) that you can revoke.
 
 Signature:
 ```
 refreshToken(token: string, privateSecretKey: string, publicSecretKey: string, headerAlgorithm: AlgorithmType,
              signAlgorithm: HashAlgorithmType, signOptions: SignOptionsInterface, verifyOptions: VerifyOptionsInterface,
-             expiresTime?: number): string | null
+             expiresTime?: number, refreshOptions?: RefreshOptions): string | null
 ```
 
 **Parameters:**
@@ -146,7 +148,10 @@ refreshToken(token: string, privateSecretKey: string, publicSecretKey: string, h
 * `signAlgorithm` (`HashAlgorithmType`): The HMAC digest (`'sha256' | 'sha512' | 'sha3-256' | 'sha3-512'`).
 * `signOptions` (`SignOptionsInterface`): The sign options of the new token.
 * `verifyOptions` (`VerifyOptionsInterface`): An object containing verification options such as `clockTolerance` and expected values for claims like `audience`, `issuer`, etc.
-* `expiresTime` (number, optional): The absolute `exp` (seconds since the epoch) of the new token. Defaults to now + 1 hour.
+* `expiresTime` (number, optional): The absolute `exp` (seconds since the epoch) of the new token, used when `signOptions.expiresIn` is not set. Defaults to now + 1 hour. The new `exp` never exceeds `orig_iat + maxLifetime`.
+* `refreshOptions` (`RefreshOptions`, optional):
+  * `maxRefreshAfterExpiry` (`"15m"`, `"7d"`, seconds…): how long after its `exp` a token can still be refreshed. Defaults to the token's own lifetime (`exp - iat`), at most 7 days (7 days when the token has no `iat`).
+  * `maxLifetime`: absolute lifetime of a chain of refreshed tokens, counted from `orig_iat`. Defaults to 30 days. A token with neither `orig_iat` nor `iat` is never refreshed.
 
 **Return Value:**
 * `string | null`: Returns a new JWT as a string if the original token is successfully verified and refreshed. Returns `null` if the token cannot be refreshed (e.g., if it is invalid, forged, still valid, or does not meet the required criteria).
@@ -168,6 +173,12 @@ if (newToken) {
 }
 ```
 
+4. generateStoredRefreshToken / hashRefreshToken
+
+`JWToken.generateStoredRefreshToken(userId)` returns `{ userId, token, hashedToken, expiresToken, createdAt }`: send
+`token` (156 random characters) to the client and store only `hashedToken`, its SHA-256 (hex). To check a refresh
+token received from a client, compare `JWToken.hashRefreshToken(received)` with the stored `hashedToken`.
+
 ### **Notice**
 ```
 it is recommended to use RS256/RS384/RS512 with an RSA key pair (>= 2048 bits): sign with the PEM private key and verify with the PEM public key.
@@ -186,6 +197,9 @@ Security
 * A header carrying `crit` is refused.
 * Tokens longer than 64 KiB are refused.
 * `refreshToken` re-checks the claims of the expired token against `verifyOptions` and the new token always carries an `exp` (now + 1 hour by default).
+* HS256/HS384/HS512 use SHA-256/SHA-384/SHA-512 as RFC 7518 requires; the `signAlgorithm` argument no longer changes the HMAC. **Tokens signed with a mismatching digest (e.g. the former README example `HS256` + `'sha3-512'`) are `INVALID`** unless `legacyHmacHash: true` is passed to `verify` (and to `refreshToken`'s `verifyOptions`); use it only during a migration, then re-issue the tokens.
+* `refreshToken` refuses a token expired for longer than `maxRefreshAfterExpiry` (default: its own lifetime, at most 7 days) or whose chain (`orig_iat`) is older than `maxLifetime` (default 30 days), and a token with neither `orig_iat` nor `iat`.
+* `generateStoredRefreshToken` returns the clear token in `token` and its SHA-256 in `hashedToken` (which used to hold the clear token): store `hashedToken`, send `token`.
 
 ### Algorithms and keys
 | `alg` | Key used by `sign` | Key used by `verify` | Requirement |

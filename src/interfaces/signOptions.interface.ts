@@ -15,4 +15,9 @@ export interface SignOptionsInterface {
     encoding?: string;
     allowInsecureKeySizes?: boolean;
     allowInvalidAsymmetricKeyTypes?: boolean;
+    /**
+     * compute the HS* HMAC with the `signAlgorithm` argument instead of the digest named by `alg` (see
+     * VerifyOptions.legacyHmacHash). Only for a migration: such tokens are not interoperable.
+     */
+    legacyHmacHash?: boolean;
 }

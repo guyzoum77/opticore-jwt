@@ -98,13 +98,23 @@ test("issuer, audience (string or list), subject checks keep working", () => {
     assert.equal(verifyRs(token, { audience: "other" }).status, "INVALID");
 });
 
-test("HS256 stays backward compatible, including the README example (HS256 header + sha3-512 HMAC)", () => {
+test("HS* use the digest named by alg (RFC 7518); the README's HS256 + sha3-512 tokens need legacyHmacHash", () => {
     const secret = "my-secret-my-secret-my-secret-32";
+    // the signAlgorithm argument no longer changes the HMAC: HS256 is always HMAC-SHA-256
     const token = JWToken.sign({ userId: 123 }, secret, "HS256", "sha3-512", { expiresIn: "2m", header: { alg: "HS256", typ: "JWT" } });
+    const [h, p, s] = token.split(".");
+    assert.equal(s, createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url"));
     const result = JWToken.verify(token, secret, "sha3-512", { algorithm: "HS256" });
     assert.equal(result.status, "VALID");
     assert.equal(result.payload.userId, 123);
     assert.equal(JWToken.verify(token, "wrong-secret-wrong-secret-wrong-1", "sha3-512", {}).status, "INVALID");
+
+    // a token issued before 2.0 with a mismatching digest: refused by default, accepted with legacyHmacHash
+    const legacy = JWToken.sign({ userId: 123 }, secret, "HS256", "sha3-512", { expiresIn: "2m", legacyHmacHash: true });
+    const [lh, lp, ls] = legacy.split(".");
+    assert.equal(ls, createHmac("sha3-512", secret).update(`${lh}.${lp}`).digest("base64url"));
+    assert.equal(JWToken.verify(legacy, secret, "sha3-512", {}).status, "INVALID");
+    assert.equal(JWToken.verify(legacy, secret, "sha3-512", { legacyHmacHash: true }).status, "VALID");
 });
 
 test("generateStoredRefreshToken uses a cryptographic RNG, not Math.random", () => {
@@ -114,6 +124,6 @@ test("generateStoredRefreshToken uses a cryptographic RNG, not Math.random", () 
     let a, b;
     try { a = JWToken.generateStoredRefreshToken("u1"); b = JWToken.generateStoredRefreshToken("u1"); } finally { Math.random = original; }
     assert.equal(calls, 0);
-    assert.equal(a.hashedToken.length, 156);
-    assert.notEqual(a.hashedToken, b.hashedToken);
+    assert.equal(a.token.length, 156);
+    assert.notEqual(a.token, b.token);
 });
