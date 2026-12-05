@@ -55,6 +55,10 @@ export class ErrorMessage {
     static tokenExpiresName: string = "expired";
     static tokenExpiresErrMsg: string = "The token provided is expired";
 
+    static expRequiredErrMsg: string = "The token provided has no expiration time";
+    static requiredClaimsErrMsg: string = "The token provided lacks a required claim";
+    static requiredClaimsTypeErrMsg: string = "The requiredClaims type provided is invalid";
+
     static tokenInactivatedErrTitle: string = "Token Inactivated";
     static tokenInactivatedErrName: string = "inactivated";
     static tokenInactivatedErrMsg: string = "The token provided is not yet active";

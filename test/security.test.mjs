@@ -193,3 +193,72 @@ test("sign with undefined options does not throw a TypeError", () => {
     const token = JWToken.sign({ sub: "u" }, SECRET, "HS256", "sha256", undefined);
     assert.equal(JWToken.verify(token, SECRET, "sha256", undefined).status, "VALID");
 });
+
+test("HS384 / HS512 use SHA-384 / SHA-512: one MAC can no longer be relabelled as another algorithm", () => {
+    for (const [alg, hash] of [["HS256", "sha256"], ["HS384", "sha384"], ["HS512", "sha512"]]) {
+        const token = JWToken.sign({ sub: "u" }, SECRET, alg, "sha256", { expiresIn: 60 });
+        const [h, p, s] = token.split(".");
+        assert.equal(s, createHmac(hash, SECRET).update(`${h}.${p}`).digest("base64url"), alg);
+        assert.equal(JWToken.verify(token, SECRET, "sha256", {}).status, "VALID", alg);
+    }
+    // an HS512 header on an HMAC-SHA-256 signature (what the signAlgorithm argument used to allow) is rejected
+    const relabelled = hs({ alg: "HS512", typ: "JWT" }, { sub: "u", exp: now() + 60 });
+    assert.equal(JWToken.verify(relabelled, SECRET, "sha256", {}).status, "INVALID");
+});
+
+test("requireExp / requiredClaims: a token without exp, or without a required claim, is INVALID", () => {
+    const noExp = JWToken.sign({ sub: "u" }, SECRET, "HS256", "sha256", {});
+    assert.equal(JWToken.verify(noExp, SECRET, "sha256", {}).status, "VALID");
+    assert.equal(JWToken.verify(noExp, SECRET, "sha256", { requireExp: true }).status, "INVALID");
+    const withExp = JWToken.sign({ sub: "u" }, SECRET, "HS256", "sha256", { expiresIn: 60 });
+    assert.equal(JWToken.verify(withExp, SECRET, "sha256", { requireExp: true, requiredClaims: ["sub", "iat"] }).status, "VALID");
+    assert.equal(JWToken.verify(withExp, SECRET, "sha256", { requiredClaims: ["sub", "tenant"] }).status, "INVALID");
+    assert.equal(JWToken.verify(withExp, SECRET, "sha256", { requiredClaims: "sub" }).status, "INVALID");
+});
+
+test("refreshToken (M8): an expired token is refreshed only within the grace window", () => {
+    // lifetime 15 min, expired 10 min ago: inside the default window (its own lifetime)
+    const recent = hs({ alg: "HS256" }, { sub: "u", iat: now() - 1500, exp: now() - 600 });
+    assert.equal(typeof JWToken.refreshToken(recent, SECRET, SECRET, "HS256", "sha256", {}, {}), "string");
+    // expired 20 min ago: outside the default window (15 min) — a leaked token is no longer convertible forever
+    const stale = hs({ alg: "HS256" }, { sub: "u", iat: now() - 2100, exp: now() - 1200 });
+    assert.equal(JWToken.refreshToken(stale, SECRET, SECRET, "HS256", "sha256", {}, {}), null);
+    assert.equal(typeof JWToken.refreshToken(stale, SECRET, SECRET, "HS256", "sha256", {}, {}, undefined, { maxRefreshAfterExpiry: "1h" }), "string");
+    // expired a year ago: never with the defaults (at most 7 days)
+    const ancient = hs({ alg: "HS256" }, { sub: "u", iat: now() - 400 * 86400, exp: now() - 365 * 86400 });
+    assert.equal(JWToken.refreshToken(ancient, SECRET, SECRET, "HS256", "sha256", {}, {}), null);
+    // no iat nor orig_iat: the absolute lifetime cannot be enforced, not refreshed
+    const noIat = hs({ alg: "HS256" }, { sub: "u", exp: now() - 10 });
+    assert.equal(JWToken.refreshToken(noIat, SECRET, SECRET, "HS256", "sha256", {}, {}), null);
+});
+
+test("refreshToken (M8): orig_iat is kept and bounds the whole chain (maxLifetime, default 30 days)", () => {
+    const first = hs({ alg: "HS256" }, { sub: "u", iat: now() - 600, exp: now() - 10 });
+    const refreshed = JWToken.refreshToken(first, SECRET, SECRET, "HS256", "sha256", { expiresIn: "1h" }, {});
+    const payload = JWToken.verify(refreshed, SECRET, "sha256", {}).payload;
+    assert.equal(payload.orig_iat, now() - 600);
+    assert.ok(payload.exp <= now() + 3600 && payload.exp > now());
+
+    // a chain started 29 days and 23.5 hours ago: the new token ends with the chain, not 1 hour later
+    const nearEnd = hs({ alg: "HS256" }, { sub: "u", orig_iat: now() - (30 * 86400 - 1800), iat: now() - 900, exp: now() - 10 });
+    const capped = JWToken.verify(JWToken.refreshToken(nearEnd, SECRET, SECRET, "HS256", "sha256", { expiresIn: "1h" }, {}), SECRET, "sha256", {}).payload;
+    assert.ok(capped.exp <= now() + 1800, `exp ${capped.exp - now()} s from now`);
+
+    // past the chain's end (a refreshed token re-signed every hour for 31 days): refused
+    const tooOld = hs({ alg: "HS256" }, { sub: "u", orig_iat: now() - 31 * 86400, iat: now() - 900, exp: now() - 10 });
+    assert.equal(JWToken.refreshToken(tooOld, SECRET, SECRET, "HS256", "sha256", {}, {}), null);
+    assert.equal(typeof JWToken.refreshToken(tooOld, SECRET, SECRET, "HS256", "sha256", {}, {}, undefined, { maxLifetime: "60d" }), "string");
+    // signOptions.expiresIn cannot push the exp past the chain's end either
+    const far = JWToken.verify(JWToken.refreshToken(nearEnd, SECRET, SECRET, "HS256", "sha256", { expiresIn: "30d" }, {}), SECRET, "sha256", {}).payload;
+    assert.ok(far.exp <= now() + 1800);
+});
+
+test("generateStoredRefreshToken returns the token for the client and only its SHA-256 for storage", () => {
+    const stored = JWToken.generateStoredRefreshToken("u1");
+    assert.equal(typeof stored.token, "string");
+    assert.equal(stored.token.length, 156);
+    assert.match(stored.hashedToken, /^[0-9a-f]{64}$/);
+    assert.notEqual(stored.hashedToken, stored.token);
+    assert.equal(JWToken.hashRefreshToken(stored.token), stored.hashedToken);
+    assert.equal(stored.userId, "u1");
+});

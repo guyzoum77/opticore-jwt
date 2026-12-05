@@ -1,6 +1,6 @@
 import {AlgorithmType} from "../types/algorithm.type";
 import {BaseUrlUtils} from "../utils/baseUrl.utils";
-import {BinaryToTextEncoding, createHmac, createPrivateKey, createPublicKey, createSign, createVerify, KeyObject, randomInt, timingSafeEqual} from "node:crypto";
+import {BinaryToTextEncoding, createHash, createHmac, createPrivateKey, createPublicKey, createSign, createVerify, KeyObject, randomInt, timingSafeEqual} from "node:crypto";
 import {HashAlgorithmType} from "../types/hashAlgorithm.type";
 import {SignOptionsInterface as SignOptions} from "../interfaces/signOptions.interface";
 import {JwtHeader} from "../interfaces/jwtHeader.interface";
@@ -12,12 +12,16 @@ import {VerifyDecodePayloadInterface as VerifyDecodePayload} from "../interfaces
 import {VerifyAccessTokenInterface as VerifyResult} from "../interfaces/VerifyAccessTokenInterface";
 import {TokenStatusEnum as tokenStatus} from "../enums/tokenStatus.enum";
 import {charsetConstant as charset} from "../utils/constants/charset.constant";
+import {RefreshOptionsInterface as RefreshOptions} from "../interfaces/refreshOptions.interface";
+import {StoredRefreshTokenInterface as StoredRefreshToken} from "../interfaces/storedRefreshToken.interface";
 
 /**
  * HS256/384/512 = HMAC with a shared secret; RS256/384/512 = RSASSA-PKCS1-v1_5 with a PEM key pair.
  * Every other algorithm (none, ES*, PS*) used to be silently signed with an HMAC: it is now refused.
  */
 const HMAC_ALGORITHMS: ReadonlySet<string> = new Set(["HS256", "HS384", "HS512"]);
+/** RFC 7518 §3.2: the HMAC digest is the one named by `alg`, whatever `signAlgorithm` says (unless legacyHmacHash). */
+const HMAC_HASHES: Readonly<Record<string, string>> = { HS256: "sha256", HS384: "sha384", HS512: "sha512" };
 const RSA_ALGORITHMS: Readonly<Record<string, string>> = { RS256: "RSA-SHA256", RS384: "RSA-SHA384", RS512: "RSA-SHA512" };
 
 const isPemKey = (key: unknown): boolean => typeof key === "string" && key.includes("-----BEGIN");
@@ -36,6 +40,19 @@ const MAX_TOKEN_LENGTH: number = 64 * 1024;
 interface KeyPolicy {
     allowInsecureKeySizes?: boolean;
     allowInvalidAsymmetricKeyTypes?: boolean;
+    legacyHmacHash?: boolean;
+}
+
+/** Default and upper bound of the refresh grace window, and default absolute lifetime of a refreshed chain. */
+const DEFAULT_MAX_REFRESH_AFTER_EXPIRY: number = 7 * 86400;
+const DEFAULT_MAX_LIFETIME: number = 30 * 86400;
+
+/**
+ * The digest of an HS* HMAC: the one named by `alg` (HS256 = sha256, HS384 = sha384, HS512 = sha512), so the three
+ * algorithms can no longer be the same MAC under a different name; `signAlgorithm` only with `legacyHmacHash`.
+ */
+function hmacHash(alg: string, hashAlgorithm: HashAlgorithmType, policy: KeyPolicy): string {
+    return policy.legacyHmacHash === true ? hashAlgorithm : HMAC_HASHES[alg];
 }
 
 /**
@@ -89,7 +106,7 @@ function computeSignature(signingInput: string, key: string, alg: string, hashAl
         throw new StackTraceHandler(msg.algTypeErrTitle, msg.algTypeErrName, keyError, JWToken.codeStatus, true);
     }
     if (HMAC_ALGORITHMS.has(alg)) {
-        return toBase64Url(createHmac(hashAlgorithm, key).update(signingInput).digest(<BinaryToTextEncoding>encoding || "base64"));
+        return toBase64Url(createHmac(hmacHash(alg, hashAlgorithm, policy), key).update(signingInput).digest(<BinaryToTextEncoding>encoding || "base64"));
     }
     const signer = createSign(RSA_ALGORITHMS[alg]);
     signer.update(signingInput);
@@ -103,7 +120,7 @@ function signatureMatches(signingInput: string, signature: string, key: string, 
         if (HMAC_ALGORITHMS.has(alg)) {
             // Compare the canonical base64url strings in constant time (a byte comparison would accept
             // several textual encodings of the same signature, i.e. a malleable token).
-            const expected: Buffer = Buffer.from(toBase64Url(createHmac(hashAlgorithm, key).update(signingInput).digest("base64")));
+            const expected: Buffer = Buffer.from(toBase64Url(createHmac(hmacHash(alg, hashAlgorithm, policy), key).update(signingInput).digest("base64")));
             const provided: Buffer = Buffer.from(signature);
             return expected.length === provided.length && timingSafeEqual(expected, provided);
         }
@@ -270,6 +287,8 @@ export class JWToken {
                 return { status: tokenStatus.invalid, message: msg.allowInsecKeyErrMsg };
             case options.allowInvalidAsymmetricKeyTypes && typeof options.allowInvalidAsymmetricKeyTypes !== 'boolean':
                 return { status: tokenStatus.invalid, message: msg.allowInvAsyErrMsg };
+            case options.requiredClaims !== undefined && (!Array.isArray(options.requiredClaims) || options.requiredClaims.some((claim: unknown) => typeof claim !== 'string')):
+                return { status: tokenStatus.invalid, message: msg.requiredClaimsTypeErrMsg };
         }
 
         if (!signatureMatches(`${headerB64}.${payloadB64}`, signature, secretKey, decodedHeader.alg as string, signAlgorithm, options)) {
@@ -286,6 +305,15 @@ export class JWToken {
 
         if (payload.nbf !== undefined && (!isFiniteNumber(payload.nbf) || currentTimestamp < payload.nbf - clockTolerance)) {
             return { status: tokenStatus.invalid, message: msg.tokenInactivatedErrMsg };
+        }
+
+        // a token without exp is valid forever: refused when requireExp is set
+        if (options.requireExp === true && !isFiniteNumber(payload.exp)) {
+            return { status: tokenStatus.invalid, message: msg.expRequiredErrMsg };
+        }
+
+        if (options.requiredClaims && options.requiredClaims.some((claim: string) => payload[claim] === undefined || payload[claim] === null)) {
+            return { status: tokenStatus.invalid, message: msg.requiredClaimsErrMsg };
         }
 
         if (options.audience && !this.validateAudience(payload.aud, options.audience)) {
@@ -323,52 +351,95 @@ export class JWToken {
      * @param signOptions
      * @param verifyOptions
      * @param expiresTime
+     * @param refreshOptions
      *
      * Return a new token when the generated token is expires.
-     * Only an EXPIRED token whose signature is valid AND whose other claims (nbf, aud, sub, iss, jti, maxAge)
-     * pass `verifyOptions` is refreshed. `expiresTime` is the absolute `exp` (seconds since epoch) of the new
-     * token; when omitted it defaults to now + 1 hour (it used to produce a token without any `exp`).
+     * Only an EXPIRED token whose signature is valid AND whose other claims (nbf, aud, sub, iss, jti, maxAge,
+     * requireExp, requiredClaims) pass `verifyOptions` is refreshed, and only:
+     * - within `refreshOptions.maxRefreshAfterExpiry` after its `exp` (default: the token's own lifetime, at most
+     *   7 days) — any expired token used to be convertible forever into a valid one;
+     * - before `orig_iat + refreshOptions.maxLifetime` (default 30 days). `orig_iat` is the `iat` of the first token of
+     *   the chain and is kept in every refreshed token; a token without `orig_iat` nor `iat` is never refreshed.
+     * The new token expires at `signOptions.expiresIn` from now if set, else at `expiresTime` (absolute, seconds since
+     * epoch), else in 1 hour — and never after `orig_iat + maxLifetime`.
      */
     static refreshToken(token: string, privateSecretKey: string, publicSecretKey: string, headerAlgorithm: AlgorithmType,
                         signAlgorithm: HashAlgorithmType, signOptions: SignOptions, verifyOptions: VerifyOptions,
-                        expiresTime?: number | undefined): string | null {
+                        expiresTime?: number | undefined, refreshOptions?: RefreshOptions): string | null {
         const verificationResult: VerifyResult = this.verify(token, publicSecretKey, signAlgorithm, verifyOptions);
 
-        if (verificationResult.status === tokenStatus.expired) {
-            const payload: VerifyDecodePayload | undefined = verificationResult.payload;
-            if (payload && isFiniteNumber(payload.exp)) {
-                // The expiry check short-circuits the other claim checks: re-run them as of just before expiry.
-                const claimsCheck: VerifyResult = this.verify(token, publicSecretKey, signAlgorithm, {
-                    ...(verifyOptions || {}),
-                    clockTimestamp: payload.exp - 1,
-                    clockTolerance: 0,
-                });
-                if (claimsCheck.status !== tokenStatus.valid) {
-                    return null;
-                }
-                delete payload.exp;
-                payload.exp = isFiniteNumber(expiresTime)
-                    ? expiresTime
-                    : Math.floor(Date.now() / 1000) + (60 * 60); // 1 hour
-                return this.sign(payload, privateSecretKey, headerAlgorithm, signAlgorithm, signOptions);
-            }
+        if (verificationResult.status !== tokenStatus.expired) {
+            return null;
+        }
+        const payload: VerifyDecodePayload | undefined = verificationResult.payload;
+        if (!payload || !isFiniteNumber(payload.exp)) {
+            return null;
+        }
+        // The expiry check short-circuits the other claim checks: re-run them as of just before expiry.
+        const claimsCheck: VerifyResult = this.verify(token, publicSecretKey, signAlgorithm, {
+            ...(verifyOptions || {}),
+            clockTimestamp: payload.exp - 1,
+            clockTolerance: 0,
+        });
+        if (claimsCheck.status !== tokenStatus.valid) {
+            return null;
         }
 
-        return null;
+        const now: number = typeof verifyOptions?.clockTimestamp === "number" ? verifyOptions.clockTimestamp : Math.floor(Date.now() / 1000);
+        const originalIssuedAt: unknown = payload.orig_iat ?? payload.iat;
+        if (!isFiniteNumber(originalIssuedAt)) {
+            return null;
+        }
+
+        const ownLifetime: number | null = isFiniteNumber(payload.iat) && payload.exp > payload.iat ? payload.exp - payload.iat : null;
+        const graceWindow: number = refreshOptions?.maxRefreshAfterExpiry !== undefined
+            ? this.toSeconds(refreshOptions.maxRefreshAfterExpiry)
+            : Math.min(ownLifetime ?? DEFAULT_MAX_REFRESH_AFTER_EXPIRY, DEFAULT_MAX_REFRESH_AFTER_EXPIRY);
+        if (!isFiniteNumber(graceWindow) || now > payload.exp + graceWindow) {
+            return null;
+        }
+
+        const maxLifetime: number = refreshOptions?.maxLifetime !== undefined ? this.toSeconds(refreshOptions.maxLifetime) : DEFAULT_MAX_LIFETIME;
+        const chainEnd: number = originalIssuedAt + maxLifetime;
+        if (!isFiniteNumber(chainEnd) || now >= chainEnd) {
+            return null;
+        }
+
+        const { expiresIn, ...otherSignOptions } = signOptions || {};
+        const requestedExp: number = expiresIn
+            ? now + this.toSeconds(expiresIn)
+            : isFiniteNumber(expiresTime) ? expiresTime : now + (60 * 60); // 1 hour
+        delete payload.exp;
+        payload.orig_iat = originalIssuedAt;
+        payload.exp = Math.min(requestedExp, chainEnd);
+        return this.sign(payload, privateSecretKey, headerAlgorithm, signAlgorithm, otherSignOptions);
     }
 
     /**
+     * A new opaque refresh token for `userId`: `token` (in clear) goes to the client, `hashedToken` (its SHA-256) is
+     * the only value to store — `hashedToken` used to hold the token itself, so a leaked table gave usable tokens.
      *
      * @param userId
      */
-    static generateStoredRefreshToken(userId: string) {
+    static generateStoredRefreshToken(userId: string): StoredRefreshToken {
         const expiresIn: Date | Object = this.defineExpiresTokenHour(1);
+        const token: string = this.generateRandomToken(156);
         return {
             userId: userId,
-            hashedToken: this.generateRandomToken(156),
+            token: token,
+            hashedToken: this.hashRefreshToken(token),
             expiresToken: expiresIn,
             createdAt: new Date(Date.now()),
         };
+    }
+
+    /**
+     * SHA-256 (hex) of a refresh token, to compare a received token with the stored `hashedToken`.
+     *
+     * @param token
+     */
+    static hashRefreshToken(token: string): string {
+        return createHash("sha256").update(String(token), "utf8").digest("hex");
     }
 
     /**
